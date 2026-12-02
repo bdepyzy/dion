@@ -386,32 +386,9 @@ class NorDion2(DistributedOrthoBase):
 
 
 def _redistribute_group(tensors: List[DTensor], placements: tuple) -> List[DTensor]:
-    first = tensors[0]
-    source_strided = any(type(p) is _StridedShard for p in first.placements)
-    target_strided = any(type(p) is _StridedShard for p in placements)
-    if source_strided != target_strided:
-        # _StridedShard compares equal to Shard, so redistribute() can silently
-        # skip the conversion. Convert through Replicate to force row movement.
-        intermediate = tuple(
-            (
-                source
-                if type(source) is _StridedShard
-                else (
-                    target
-                    if type(target) is _StridedShard
-                    else target if source_strided else source
-                )
-            )
-            for source, target in zip(first.placements, placements)
-        )
-        replicated = tuple(
-            Replicate() if type(p) is _StridedShard else p for p in intermediate
-        )
-        stages = (
-            (intermediate, replicated) if source_strided else (replicated, intermediate)
-        )
-        for layout in stages:
-            tensors = _redistribute_group_direct(tensors, layout)
+    # PyTorch handles _StridedShard -> Shard by replicating and resharding.
+    # Gathering another axis while retaining the strided shard is invalid: its
+    # split factor encodes the shard order on the other axis.
     return _redistribute_group_direct(tensors, placements)
 
 
