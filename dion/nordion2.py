@@ -81,6 +81,15 @@ class NorDion2(DistributedOrthoBase):
             The gap is scale-dependent (see megabatch docstring); they tie at
             moderate scale, so "local" is the default. No-op off the row-sharded
             path.
+        use_native_mesh: Experimental native Newton--Schulz path for matrices
+            with regular Shard placements on one row and one column mesh axis.
+            Other axes must be replicated and selection_scope must be "local".
+            Unsupported layouts use the redistribution path. Default False.
+            Only the Polar Express update is supported by this path.
+        native_mesh_chunk_size: Maximum parameters per native async task.
+            Smaller chunks provide independent work that can overlap collective
+            waits. None batches all same-shaped parameters and is recommended
+            for regular use. Default None. Ignored when use_native_mesh is False.
 
     NorDion2 optimizer applying Dion2 update to NorMuon
     """
@@ -108,6 +117,8 @@ class NorDion2(DistributedOrthoBase):
         newton_schulz_func: Optional[Callable] = None,
         triton_post_ortho: bool = False,
         selection_scope: str = "local",
+        use_native_mesh: bool = False,
+        native_mesh_chunk_size: Optional[int] = None,
     ):
         # Validate hyperparameters
         if lr < 0.0:
@@ -128,6 +139,14 @@ class NorDion2(DistributedOrthoBase):
             raise ValueError(
                 f"Invalid adjust_lr value: {adjust_lr}. Must be 'spectral_norm', 'rms_norm', or None."
             )
+        assert (
+            native_mesh_chunk_size is None or native_mesh_chunk_size >= 1
+        ), f"native_mesh_chunk_size must be at least 1, got {native_mesh_chunk_size}"
+        assert not use_native_mesh or (
+            use_polar_express
+            and not use_gram_newton_schulz
+            and newton_schulz_func is None
+        ), "use_native_mesh currently supports only the default Polar Express update"
 
         defaults = dict(
             lr=lr,
@@ -159,6 +178,8 @@ class NorDion2(DistributedOrthoBase):
                     "Install it with: pip install dion[triton]  (or: pip install triton)"
                 )
         self._triton_post_ortho = triton_post_ortho
+        self._use_native_mesh = use_native_mesh
+        self._native_mesh_chunk_size = native_mesh_chunk_size
 
     def _get_or_initialize_state(self, param: Tensor, algo: str, group: dict) -> dict:
         state = super()._get_or_initialize_state(param, algo, group)
@@ -297,6 +318,39 @@ class NorDion2(DistributedOrthoBase):
                 variances_neuron = [s["variance_neuron"] for s in states]
 
                 if self._uses_mesh_layout(params[0]):
+                    native_axes = None
+                    if self._use_native_mesh and params[0].ndim == 2:
+                        axes = {
+                            p.dim: axis
+                            for axis, p in enumerate(params[0].placements)
+                            if type(p) is Shard
+                        }
+                        if (
+                            set(axes) == {0, 1}
+                            and sum(type(p) is Shard for p in params[0].placements) == 2
+                            and all(
+                                p.is_replicate() or type(p) is Shard
+                                for p in params[0].placements
+                            )
+                        ):
+                            native_axes = axes[0], axes[1]
+                    if native_axes is not None:
+                        from .native_mesh import nordion2_update_native_async
+
+                        chunk_size = self._native_mesh_chunk_size or len(params)
+                        for start in range(0, len(params), chunk_size):
+                            chunk = slice(start, start + chunk_size)
+                            yield AsyncTask(
+                                nordion2_update_native_async(
+                                    params[chunk],
+                                    gradients[chunk],
+                                    momentums[chunk],
+                                    variances_neuron[chunk],
+                                    *native_axes,
+                                    update_args,
+                                )
+                            )
+                        continue
                     placements, row_axis = self._work_layout(params[0])
                     yield AsyncTask(nordion2_update_mesh_async(
                         params, gradients, momentums, variances_neuron,
@@ -332,6 +386,38 @@ class NorDion2(DistributedOrthoBase):
 
 
 def _redistribute_group(tensors: List[DTensor], placements: tuple) -> List[DTensor]:
+    first = tensors[0]
+    source_strided = any(type(p) is _StridedShard for p in first.placements)
+    target_strided = any(type(p) is _StridedShard for p in placements)
+    if source_strided != target_strided:
+        # _StridedShard compares equal to Shard, so redistribute() can silently
+        # skip the conversion. Convert through Replicate to force row movement.
+        intermediate = tuple(
+            (
+                source
+                if type(source) is _StridedShard
+                else (
+                    target
+                    if type(target) is _StridedShard
+                    else target if source_strided else source
+                )
+            )
+            for source, target in zip(first.placements, placements)
+        )
+        replicated = tuple(
+            Replicate() if type(p) is _StridedShard else p for p in intermediate
+        )
+        stages = (
+            (intermediate, replicated) if source_strided else (replicated, intermediate)
+        )
+        for layout in stages:
+            tensors = _redistribute_group_direct(tensors, layout)
+    return _redistribute_group_direct(tensors, placements)
+
+
+def _redistribute_group_direct(
+    tensors: List[DTensor], placements: tuple
+) -> List[DTensor]:
     """Redistribute one shape group with a single collective per mesh axis.
 
     The leading stack dimension is replicated, so DTensor's uneven/strided

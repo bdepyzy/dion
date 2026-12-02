@@ -83,7 +83,17 @@ def _mesh_worker(rank, ndim, rendezvous, backend="gloo"):
         dist.destroy_process_group()
 
 
-def _compare_layout(mesh, shape, placements, row_axis, scope, fraction):
+def _compare_layout(
+    mesh,
+    shape,
+    placements,
+    row_axis,
+    scope,
+    fraction,
+    use_native_mesh=False,
+    rtol=1e-5,
+    atol=1e-6,
+):
     torch.manual_seed(104)
     initial = [torch.randn(shape).to(mesh.device_type) for _ in range(3)]
     params = [
@@ -104,7 +114,12 @@ def _compare_layout(mesh, shape, placements, row_axis, scope, fraction):
         return batch.clone()
 
     refs = [torch.nn.Parameter(reference_tensor(t)) for t in initial]
-    kwargs = dict(lr=0.02, fraction=fraction, selection_scope=scope)
+    kwargs = dict(
+        lr=0.02,
+        fraction=fraction,
+        selection_scope=scope,
+        use_native_mesh=use_native_mesh,
+    )
     opt = Dion3(params, distributed_mesh=mesh, **kwargs)
     ref_opt = Dion3(refs, distributed_mesh=ref_mesh, **kwargs)
     variance_layout = tuple(
@@ -141,12 +156,57 @@ def _compare_layout(mesh, shape, placements, row_axis, scope, fraction):
                     if isinstance(expected, DTensor)
                     else expected
                 )
-                torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
         if step == 1:
             # Preserve state through optimizer reconstruction and resume.
             saved = copy.deepcopy(opt.state_dict())
             opt = Dion3(params, distributed_mesh=mesh, **kwargs)
             opt.load_state_dict(saved)
+
+
+def _native_worker(rank, ndim, rendezvous, backend="gloo"):
+    torch.set_num_threads(1)
+    torch.compiler.set_stance("force_eager")
+    device_type = "cuda" if backend == "nccl" else "cpu"
+    if backend == "nccl":
+        torch.cuda.set_device(rank)
+    dist.init_process_group(
+        backend,
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2**ndim,
+        timeout=timedelta(seconds=300),
+    )
+    try:
+        mesh = init_device_mesh(
+            device_type,
+            (2,) * ndim,
+            mesh_dim_names=tuple(f"axis{i}" for i in range(ndim)),
+        )
+        placements = (
+            (Replicate(), Shard(0), Shard(1)) if ndim == 3 else (Shard(0), Shard(1))
+        )
+        row_axis = ndim - 2
+        collective_context = (
+            patch.object(dist, "all_to_all", _gloo_all_to_all)
+            if backend == "gloo"
+            else nullcontext()
+        )
+        with collective_context:
+            for fraction in (0.5, 1.0):
+                _compare_layout(
+                    mesh,
+                    (8, 12),
+                    placements,
+                    row_axis,
+                    "local",
+                    fraction,
+                    use_native_mesh=True,
+                    rtol=0.02,
+                    atol=0.02,
+                )
+    finally:
+        dist.destroy_process_group()
 
 
 def _reject_incomplete_mesh(mesh):
@@ -225,6 +285,28 @@ def test_multidimensional_mesh_nccl(ndim, tmp_path):
         pytest.skip(f"needs {2**ndim} GPUs for native NCCL")
     mp.spawn(
         _mesh_worker,
+        args=(ndim, (tmp_path / "rdzv").as_uri(), "nccl"),
+        nprocs=2**ndim,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_native_multidimensional_mesh_matches_1d_reference(ndim, tmp_path):
+    mp.spawn(
+        _native_worker,
+        args=(ndim, (tmp_path / "rdzv").as_uri()),
+        nprocs=2**ndim,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_native_multidimensional_mesh_nccl(ndim, tmp_path):
+    if torch.cuda.device_count() < 2**ndim:
+        pytest.skip(f"needs {2**ndim} GPUs for native NCCL")
+    mp.spawn(
+        _native_worker,
         args=(ndim, (tmp_path / "rdzv").as_uri(), "nccl"),
         nprocs=2**ndim,
         join=True,
