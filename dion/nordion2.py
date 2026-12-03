@@ -90,6 +90,11 @@ class NorDion2(DistributedOrthoBase):
             Smaller chunks provide independent work that can overlap collective
             waits. None batches all same-shaped parameters and is recommended
             for regular use. Default None. Ignored when use_native_mesh is False.
+        defer_state_initialization: If True, allocate zero-filled optimizer state at the
+            first step (after any closure) instead of at construction. This limits
+            overlap with forward and backward activations without changing the
+            first update, or rank-symmetric state required by distributed checkpointing.
+            Default False.
 
     NorDion2 optimizer applying Dion2 update to NorMuon
     """
@@ -119,6 +124,7 @@ class NorDion2(DistributedOrthoBase):
         selection_scope: str = "local",
         use_native_mesh: bool = False,
         native_mesh_chunk_size: Optional[int] = None,
+        defer_state_initialization: bool = False,
     ):
         # Validate hyperparameters
         if lr < 0.0:
@@ -169,6 +175,7 @@ class NorDion2(DistributedOrthoBase):
             use_triton=use_triton,
             use_polar_express=use_polar_express,
             newton_schulz_func=newton_schulz_func,
+            defer_state_initialization=defer_state_initialization,
         )
         if triton_post_ortho:
             from .dion2_triton import TRITON_AVAILABLE

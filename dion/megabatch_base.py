@@ -52,6 +52,7 @@ class DistributedOrthoBase(Optimizer):
         use_triton: bool = False,
         use_polar_express: bool = True,
         newton_schulz_func: Optional[Callable] = None,
+        defer_state_initialization: bool = False,
     ):
         super().__init__(params, defaults)
         self._algo_name = algo_name
@@ -157,10 +158,11 @@ class DistributedOrthoBase(Optimizer):
         # this way is per group and latching; see _live_hyperparams.
         self._hyperparam_tensors: dict = {}
         self._live_hyperparams_by_group: dict = {}
-        for group in self.param_groups:
-            self._prepopulate_group_state(group)
+        if not defer_state_initialization:
+            for group in self.param_groups:
+                self._prepopulate_group_state(group)
+            self._state_prepopulated = True
         self._sync_hyperparam_tensors()
-        self._state_prepopulated = True
 
     def _prepopulate_group_state(self, group: dict) -> None:
         algo = group["algorithm"]
@@ -215,6 +217,14 @@ class DistributedOrthoBase(Optimizer):
                 self._ensure_hyperparam_tensor(index, name)
             self._prepopulate_group_state(self.param_groups[-1])
 
+    def _ensure_state_prepopulated(self) -> None:
+        """Populate all parameter states before an update, if deferred."""
+        if self._state_prepopulated:
+            return
+        for group in self.param_groups:
+            self._prepopulate_group_state(group)
+        self._state_prepopulated = True
+
     @torch.no_grad()
     def step(self, closure=None):
         """Perform a single optimization step."""
@@ -223,6 +233,7 @@ class DistributedOrthoBase(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        self._ensure_state_prepopulated()
         # The LR is carried as a device tensor the kernels read directly (see
         # _ensure_hyperparam_tensor); a scheduler updates it in place outside the graph and every
         # replay re-reads the live value. Push in anything a caller assigned to
@@ -611,6 +622,13 @@ class DistributedOrthoBase(Optimizer):
                 state = self.state.get(param)
                 if state is not None:
                     self._restore_step_tensor(state, param, group)
+
+        # Empty checkpoints still need their deferred state on the first step.
+        self._state_prepopulated = all(
+            bool(self.state.get(param))
+            for group in self.param_groups
+            for param in group["params"]
+        )
 
     def _restore_step_tensor(self, state: dict, param: Tensor, group: dict) -> None:
         """Repair a loaded AdamW device step counter.
