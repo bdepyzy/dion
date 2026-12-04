@@ -16,13 +16,14 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from test_megabatch_flatten import _gloo_all_to_all
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 from torch.distributed.tensor.placement_types import _StridedShard
 
 from dion import Dion3
-from test_megabatch_flatten import _gloo_all_to_all
+from dion.nordion2 import nordion2_update_mesh_async
 
 
 def _cases(ndim):
@@ -76,6 +77,19 @@ def _mesh_worker(rank, ndim, rendezvous, backend="gloo"):
                         _compare_layout(
                             mesh, shape, placements, row_axis, scope, fraction
                         )
+            _compare_layout(
+                mesh,
+                (3, 7, 11) if ndim == 3 else (7, 11),
+                (Replicate(), Shard(0), Shard(1))
+                if ndim == 3
+                else (Shard(0), Shard(1)),
+                2 if ndim == 3 else 0,
+                "local",
+                0.5,
+                rtol=0,
+                atol=0,
+                mesh_update_chunk_size=2,
+            )
             _fsdp_tp_training(dp_size=2 ** (ndim - 2), device_type=device_type)
             if ndim == 3:
                 _reject_incomplete_mesh(mesh)
@@ -93,6 +107,7 @@ def _compare_layout(
     use_native_mesh=False,
     rtol=1e-5,
     atol=1e-6,
+    mesh_update_chunk_size=None,
 ):
     torch.manual_seed(104)
     initial = [torch.randn(shape).to(mesh.device_type) for _ in range(3)]
@@ -119,7 +134,9 @@ def _compare_layout(
         fraction=fraction,
         selection_scope=scope,
         use_native_mesh=use_native_mesh,
+        mesh_update_chunk_size=mesh_update_chunk_size,
     )
+    mesh_batches = []
     opt = Dion3(params, distributed_mesh=mesh, **kwargs)
     ref_opt = Dion3(refs, distributed_mesh=ref_mesh, **kwargs)
     variance_layout = tuple(
@@ -132,7 +149,14 @@ def _compare_layout(
             grad = torch.randn(shape).to(mesh.device_type)
             p.grad = distribute_tensor(grad, mesh, placements)
             r.grad = reference_tensor(grad)
-        opt.step()
+        def record_batch(X, *args, **kwargs):
+            mesh_batches.append(len(X))
+            return nordion2_update_mesh_async(X, *args, **kwargs)
+
+        with patch(
+            "dion.nordion2.nordion2_update_mesh_async", side_effect=record_batch
+        ):
+            opt.step()
         if (
             math.prod(
                 refs[0].to_local().shape[:-2]
@@ -162,6 +186,8 @@ def _compare_layout(
             saved = copy.deepcopy(opt.state_dict())
             opt = Dion3(params, distributed_mesh=mesh, **kwargs)
             opt.load_state_dict(saved)
+    if mesh_update_chunk_size is not None:
+        assert mesh_batches == [2, 1, 2, 1, 2, 1]
 
 
 def _native_worker(rank, ndim, rendezvous, backend="gloo"):

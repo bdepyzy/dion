@@ -87,6 +87,11 @@ class NorDion2(DistributedOrthoBase):
             Unsupported layouts use the redistribution path. Default False.
             Only the Polar Express update is supported by this path.
         native_mesh_chunk_size: Maximum parameters per native async task.
+            Ignored when use_native_mesh is False.
+        mesh_update_chunk_size: Maximum parameter tensors per multidimensional-mesh
+            update task. Bounds work-buffer memory per task in exchange for more tasks;
+            multiple tasks may remain alive concurrently. Default None keeps one task
+            per full shape group.
             Smaller chunks provide independent work that can overlap collective
             waits. None batches all same-shaped parameters and is recommended
             for regular use. Default None. Ignored when use_native_mesh is False.
@@ -124,6 +129,7 @@ class NorDion2(DistributedOrthoBase):
         selection_scope: str = "local",
         use_native_mesh: bool = False,
         native_mesh_chunk_size: Optional[int] = None,
+        mesh_update_chunk_size: Optional[int] = None,
         defer_state_initialization: bool = False,
     ):
         # Validate hyperparameters
@@ -145,9 +151,14 @@ class NorDion2(DistributedOrthoBase):
             raise ValueError(
                 f"Invalid adjust_lr value: {adjust_lr}. Must be 'spectral_norm', 'rms_norm', or None."
             )
-        assert (
-            native_mesh_chunk_size is None or native_mesh_chunk_size >= 1
-        ), f"native_mesh_chunk_size must be at least 1, got {native_mesh_chunk_size}"
+        assert native_mesh_chunk_size is None or native_mesh_chunk_size >= 1, (
+            f"native_mesh_chunk_size must be at least 1, got {native_mesh_chunk_size}"
+        )
+        if mesh_update_chunk_size is not None and mesh_update_chunk_size < 1:
+            raise ValueError(
+                "mesh_update_chunk_size must be at least 1, "
+                f"got {mesh_update_chunk_size}"
+            )
         assert not use_native_mesh or (
             use_polar_express
             and not use_gram_newton_schulz
@@ -187,6 +198,7 @@ class NorDion2(DistributedOrthoBase):
         self._triton_post_ortho = triton_post_ortho
         self._use_native_mesh = use_native_mesh
         self._native_mesh_chunk_size = native_mesh_chunk_size
+        self._mesh_update_chunk_size = mesh_update_chunk_size
 
     def _get_or_initialize_state(self, param: Tensor, algo: str, group: dict) -> dict:
         state = super()._get_or_initialize_state(param, algo, group)
@@ -359,10 +371,20 @@ class NorDion2(DistributedOrthoBase):
                             )
                         continue
                     placements, row_axis = self._work_layout(params[0])
-                    yield AsyncTask(nordion2_update_mesh_async(
-                        params, gradients, momentums, variances_neuron,
-                        placements, row_axis, update_args,
-                    ))
+                    chunk_size = self._mesh_update_chunk_size or len(params)
+                    for start in range(0, len(params), chunk_size):
+                        chunk = slice(start, start + chunk_size)
+                        yield AsyncTask(
+                            nordion2_update_mesh_async(
+                                params[chunk],
+                                gradients[chunk],
+                                momentums[chunk],
+                                variances_neuron[chunk],
+                                placements,
+                                row_axis,
+                                update_args,
+                            )
+                        )
                     continue
 
                 if num_heads is not None:
